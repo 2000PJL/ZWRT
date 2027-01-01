@@ -1,0 +1,661 @@
+#
+# OpenWrt / ZWRT CI for Skyworth SK-D840N (ZTE ZX279133)
+#
+name: Build SK-D840N Firmware
+
+on:
+  schedule:
+    - cron: '0 20 * * 1,4'
+  workflow_dispatch:
+    inputs:
+      cache_generation:
+        description: >-
+          Cache key generation. Keep 1 for normal builds. Bump it (2, 3, ...) to
+          re-snapshot every category. For a genuinely cold build, delete the
+          entries under Actions -> Caches instead.
+        required: false
+        default: '1'
+        type: string
+      create_release:
+        description: 'Create a GitHub Release after a successful build'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: build-sk-d840n-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TZ: Asia/Shanghai
+  FIRMWARE_TAG: ZWRT-SK-D840N
+  DEVICE_TARGET: zte
+  DEVICE_SUBTARGET: zx279133
+  DEVICE_PROFILE: skyworth_sk-d840n
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  check:
+    name: Check if build needed
+    runs-on: ubuntu-24.04
+    outputs:
+      should_build: ${{ steps.decide.outputs.should_build }}
+      commitHash: ${{ steps.getHash.outputs.commitHash }}
+    steps:
+      - name: Get latest commit hash
+        id: getHash
+        run: |
+          COMMIT_HASH=$(git ls-remote ${{ github.server_url }}/${{ github.repository }} refs/heads/${{ github.ref_name }} | cut -f1)
+          if [ -z "$COMMIT_HASH" ]; then
+            COMMIT_HASH="${{ github.sha }}"
+          fi
+          echo "commitHash=$COMMIT_HASH" >> "$GITHUB_OUTPUT"
+          echo "Latest commit: $COMMIT_HASH"
+
+      - name: Check if already built
+        id: cacheHash
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/cache/restore@v4
+        with:
+          path: .commitHash
+          key: skd840n-built-${{ steps.getHash.outputs.commitHash }}
+
+      - name: Decide whether to build
+        id: decide
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "Manual trigger, always build."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          elif [ "${{ steps.cacheHash.outputs.cache-hit }}" = "true" ]; then
+            echo "Commit ${{ steps.getHash.outputs.commitHash }} was already built. Skipping."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New commit detected, build needed."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build_sk_d840n:
+    name: Build SK-D840N Firmware
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      CACHE_GEN: ${{ github.event.inputs.cache_generation || '1' }}
+    steps:
+      - name: Checkout ZWRT
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Get Source Info
+        run: |
+          echo "SOURCE_REPO=${{ github.repository }}" >> "$GITHUB_ENV"
+          COMMIT_AUTHOR=$(git log -1 --format="作者: %an <%ae>" 2>/dev/null || echo "作者: unknown")
+          echo "COMMIT_AUTHOR=$COMMIT_AUTHOR" >> "$GITHUB_ENV"
+          COMMIT_DATE=$(git log -1 --format="时间: %ci" 2>/dev/null || echo "时间: unknown")
+          echo "COMMIT_DATE=$COMMIT_DATE" >> "$GITHUB_ENV"
+          COMMIT_MESSAGE=$(git log -1 --format="内容: %s" 2>/dev/null || echo "内容: unknown")
+          echo "COMMIT_MESSAGE=$COMMIT_MESSAGE" >> "$GITHUB_ENV"
+          COMMIT_HASH=$(git log -1 --format="hash: %H" 2>/dev/null || echo "hash: unknown")
+          echo "COMMIT_HASH=$COMMIT_HASH" >> "$GITHUB_ENV"
+          COMMIT_SHORT_HASH=$(git log -1 --format="%h" 2>/dev/null || echo "unknown")
+          echo "COMMIT_SHORT_HASH=$COMMIT_SHORT_HASH" >> "$GITHUB_ENV"
+          # Version stamp is derived from the commit timestamp, not the build clock,
+          # so a rebuild of the same commit yields the same version.
+          COMMIT_TS=$(git log -1 --format=%ct 2>/dev/null || echo "")
+          [ -n "$COMMIT_TS" ] || COMMIT_TS=$(date +%s)
+          BUILD_STAMP=$(date -u -d "@$COMMIT_TS" +%Y%m%d.%H%M%S)
+          echo "BUILD_STAMP=$BUILD_STAMP" >> "$GITHUB_ENV"
+          echo "IMAGE_VERSION=${BUILD_STAMP}-${COMMIT_SHORT_HASH}" >> "$GITHUB_ENV"
+          # Reproducible timestamps for images/partition GUIDs and packaged files.
+          echo "SOURCE_DATE_EPOCH=$COMMIT_TS" >> "$GITHUB_ENV"
+          echo "BUILD_DATE=$(date +'%Y-%m-%d %H:%M:%S')" >> "$GITHUB_ENV"
+          echo "BUILD_DATE_TAG=$(date +'%Y-%m-%d')" >> "$GITHUB_ENV"
+
+      - name: Check Server Performance
+        run: |
+          echo "--------------------------CPU信息--------------------------"
+          echo "CPU核心数量: $(nproc)"
+          echo "CPU型号信息: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs || true)"
+          echo "--------------------------内存信息--------------------------"
+          free -h
+          echo "--------------------------硬盘信息--------------------------"
+          df -hT
+
+      - name: Restore apt archive cache
+        id: aptcache
+        uses: actions/cache/restore@v4
+        with:
+          path: .apt/archives
+          key: skd840n-apt-archives-${{ runner.os }}-${{ env.CACHE_GEN }}-${{ hashFiles('.github/workflows/build-sk-d840n.yml') }}
+          restore-keys: |
+            skd840n-apt-archives-${{ runner.os }}-
+
+      - name: Space cleanup and Initialization environment
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/.apt/archives/partial"
+          echo "Dir::Cache \"$GITHUB_WORKSPACE/.apt\";" \
+            | sudo tee /etc/apt/apt.conf.d/99zwrt-cache-archives > /dev/null
+
+          sudo rm -rf /usr/share/dotnet /etc/mysql /etc/php /usr/local/lib/android
+          sudo apt-mark hold grub-efi-amd64-signed || true
+
+          sudo DEBIAN_FRONTEND=noninteractive apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -y --ignore-missing purge \
+            azure-cli* docker* ghc* zulu* llvm* firefox google* dotnet* powershell* \
+            openjdk* mysql* php* mongodb* snap* || true
+
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -y install \
+            autoconf automake autopoint bc binutils bison build-essential bzip2 \
+            ccache clang cmake cpio curl device-tree-compiler file flex \
+            g++-multilib gawk gcc-multilib gettext git gperf haveged help2man \
+            intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libfuse-dev \
+            libglib2.0-dev libgmp-dev libgnutls28-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev lld llvm make ninja-build patch pkgconf python3 \
+            python3-docutils python3-ply python3-pyelftools python3-setuptools \
+            python3-yaml re2c rsync squashfs-tools swig texinfo time unzip wget \
+            xz-utils xxd zlib1g-dev zstd
+
+          sudo systemctl daemon-reload
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -y autoremove --purge
+          sudo timedatectl set-timezone "$TZ"
+          echo "apt archives kept for caching: $(find .apt/archives -maxdepth 1 -name '*.deb' | wc -l) files, $(du -sh .apt/archives | cut -f1)"
+
+      - name: Save apt archive cache
+        if: always() && steps.aptcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .apt/archives
+          key: skd840n-apt-archives-${{ runner.os }}-${{ env.CACHE_GEN }}-${{ hashFiles('.github/workflows/build-sk-d840n.yml') }}
+
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          swap-storage: true
+
+      - name: Restore feeds cache
+        id: feeds
+        uses: actions/cache/restore@v4
+        with:
+          path: feeds
+          key: skd840n-feeds-${{ env.CACHE_GEN }}-${{ hashFiles('feeds.conf.default') }}
+          restore-keys: |
+            skd840n-feeds-
+
+      - name: Update and install feeds
+        run: |
+          if [ "${{ steps.feeds.outputs.cache-hit }}" != "true" ]; then
+            echo "Feeds cache miss, updating from remote..."
+            ./scripts/feeds update -a
+          else
+            echo "Feeds cache hit, skipping update."
+          fi
+          ./scripts/feeds install -a
+
+      - name: Configure SK-D840N target
+        run: |
+          cat > .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_skyworth_sk-d840n=y
+          CONFIG_DEVEL=y
+          CONFIG_CCACHE=y
+          CONFIG_AUTOREMOVE=y
+          EOF
+          make defconfig
+
+          for sym in \
+            CONFIG_TARGET_zte \
+            CONFIG_TARGET_zte_zx279133 \
+            CONFIG_TARGET_zte_zx279133_DEVICE_skyworth_sk-d840n \
+            CONFIG_DEVEL \
+            CONFIG_CCACHE \
+            CONFIG_AUTOREMOVE \
+            CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE \
+            CONFIG_PACKAGE_kmod-nnp \
+            CONFIG_PACKAGE_nnp-firmware \
+            CONFIG_PACKAGE_zte-core \
+            CONFIG_PACKAGE_zte-client-limits \
+            CONFIG_PACKAGE_zte-wan-ports \
+            CONFIG_PACKAGE_zte-pon-tools \
+            CONFIG_PACKAGE_npu-qos \
+            CONFIG_PACKAGE_sqm-npu-policy \
+            CONFIG_PACKAGE_luci \
+            CONFIG_PACKAGE_luci-theme-design \
+            CONFIG_PACKAGE_luci-app-zte-pon \
+            CONFIG_PACKAGE_dnsmasq-full; do
+            if ! grep -qx "${sym}=y" .config; then
+              echo "::error::${sym}=y is missing from .config after make defconfig"
+              grep -E "^${sym}[= ]" .config || echo "  (absent from .config)"
+              exit 1
+            fi
+          done
+
+          echo "=== SK-D840N config summary ==="
+          grep -E '^CONFIG_TARGET_(zte|zte_zx279133|zte_zx279133_DEVICE_)|^CONFIG_USE_APK=|^# CONFIG_PACKAGE_dnsmasq is not set|^CONFIG_PACKAGE_dnsmasq-full=' .config || true
+          echo "selected packages: $(grep -c '^CONFIG_PACKAGE_.*=y' .config)"
+
+      # No cache key below contains .config: `feeds install` regenerates it.
+      - name: Restore toolchain cache
+        id: toolchain
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            dl
+            build_dir/toolchain-*
+            staging_dir/toolchain-*
+          key: skd840n-toolchain-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-${{ env.CACHE_GEN }}-${{ hashFiles('toolchain/**', 'include/kernel-*', 'include/kernel.mk', 'include/prereq-build.mk', 'config/Config*', 'rules.mk', 'feeds.conf.default', '.github/workflows/build-sk-d840n.yml') }}
+          restore-keys: |
+            skd840n-toolchain-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-
+
+      - name: Restore tools cache
+        id: tools
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            build_dir/host*
+            staging_dir/host*
+          key: skd840n-tools-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-${{ env.CACHE_GEN }}-${{ hashFiles('tools/**', 'include/host-build.mk', 'include/download.mk', 'include/unpack.mk', 'rules.mk', '.github/workflows/build-sk-d840n.yml') }}
+          restore-keys: |
+            skd840n-tools-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-
+
+      - name: Restore ccache
+        id: ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: skd840n-ccache-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-${{ env.CACHE_GEN }}-${{ hashFiles('.github/workflows/build-sk-d840n.yml') }}
+          restore-keys: |
+            skd840n-ccache-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-
+
+      - name: Configure ccache
+        run: |
+          mkdir -p .ccache
+          cat > .ccache/ccache.conf <<EOF
+          max_size = 1.0G
+          base_dir = $GITHUB_WORKSPACE
+          cache_dir_levels = 2
+          compression = true
+          compression_level = 5
+          sloppiness = pch_defines,time_macros
+          hash_dir = false
+          temporary_dir = /tmp/ccache-temp
+          EOF
+          echo "CCACHE_DIR=$PWD/.ccache" >> "$GITHUB_ENV"
+          echo "=== ccache directory right after restore ==="
+          du -sh .ccache 2>/dev/null || echo "0"
+
+      - name: Restore packages cache
+        id: packages
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            staging_dir/target-*
+            build_dir/target-*
+          key: skd840n-packages-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-${{ env.CACHE_GEN }}-${{ hashFiles('config/**', 'include/**', 'rules.mk', 'feeds.conf.default', '.github/workflows/build-sk-d840n.yml') }}
+          # Keep the generation in restore-keys so a snapshot from an incompatible
+          # package selection cannot win after a seed/config change.
+          restore-keys: |
+            skd840n-packages-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-${{ env.CACHE_GEN }}-
+
+      # Re-date every restored build tree to "now": without it, every restored stamp is
+      # older than the fresh checkout and make rebuilds the world even on a cache hit.
+      # Subtree gates are excluded so changed inputs still trigger a rebuild.
+      - name: Repair timestamps of restored build trees
+        run: |
+          echo "Re-dating restored build trees..."
+          for d in dl build_dir/toolchain-* staging_dir/toolchain-* \
+                   build_dir/host* staging_dir/host* \
+                   staging_dir/target-* build_dir/target-*; do
+            find "$d" -type f \
+              -not -name '.tools_*' -not -name '.toolchain_*' \
+              -not -name '.package_*' -not -name '.target_*' \
+              -exec touch {} + 2>/dev/null || true
+          done
+          echo "=== restored tree sizes after re-dating ==="
+          du -sh build_dir staging_dir dl 2>/dev/null || true
+          date '+re-dated at %H:%M:%S'
+
+      - name: Download packages
+        run: make download -j16
+
+      - name: Compile firmware
+        id: compile
+        run: |
+          set -o pipefail
+          export CCACHE_DIR="$PWD/.ccache"
+          echo "=== ccache directory size (before build) ==="
+          du -sh .ccache 2>/dev/null || echo "0"
+          ccache -z || true
+          echo "Starting compilation with $(nproc) threads"
+          # scripts/getver.sh:try_version() reads TOPDIR/version first, so this file
+          # becomes REVISION -> /etc/openwrt_release and *.buildinfo on the device.
+          echo "$IMAGE_VERSION" > version
+          echo "REVISION for this build: $(cat version)"
+          echo "SOURCE_DATE_EPOCH: ${SOURCE_DATE_EPOCH:-unset}"
+          if make -j$(( $(nproc) + 2 )) 2>&1 | tee /tmp/build-main.log; then
+            echo "status=success" >> "$GITHUB_OUTPUT"
+            echo "=== ccache statistics (this run only) ==="
+            ccache -s -v || true
+            echo "=== Final Cache Directory Size ==="
+            du -sh .ccache 2>/dev/null || echo "0"
+            exit 0
+          fi
+
+          echo "Build failed!"
+          set +e
+          pkg=$(grep -o 'ERROR: package/[^ ]* failed to build' /tmp/build-main.log | head -1 | sed 's|ERROR: package/||; s| failed to build||')
+          echo "Failing package: ${pkg:-unknown}"
+          if [ -n "$pkg" ]; then
+            echo "=== Verbose re-run: package/${pkg} ==="
+            make "package/${pkg}/compile" V=s 2>&1 | tee /tmp/pkg-verbose.log | tail -150
+          fi
+
+          stage=$(grep -o 'ERROR: [^ ]* failed to build' /tmp/build-main.log | head -1 | sed 's|ERROR: ||; s| failed to build||')
+          echo "Failing stage: ${stage:-unknown}"
+          if [ "$stage" = "target/linux" ]; then
+            echo "=== Verbose re-run: target/install ==="
+            make target/install -j$(( $(nproc) + 2 )) V=s 2>&1 | tee /tmp/target-verbose.log | tail -200
+            echo "target/install re-run exit: ${PIPESTATUS[0]}"
+          elif [ -n "$stage" ] && [ -z "$pkg" ]; then
+            echo "=== Verbose re-run: ${stage}/compile ==="
+            make "${stage}/compile" -j$(( $(nproc) + 2 )) V=s 2>&1 | tee /tmp/stage-verbose.log | tail -200
+            echo "${stage}/compile re-run exit: ${PIPESTATUS[0]}"
+          fi
+
+          echo "=== Last 100 lines of main build log ==="
+          tail -100 /tmp/build-main.log || true
+          for f in /tmp/target-verbose.log /tmp/stage-verbose.log /tmp/pkg-verbose.log; do
+            if [ -f "$f" ]; then
+              echo "=== Last 80 lines of $f ==="
+              tail -80 "$f" || true
+            fi
+          done
+          exit 1
+
+      - name: Verify SK-D840N firmware outputs
+        if: steps.compile.outputs.status == 'success'
+        run: |
+          TARGET_DIR=bin/targets/zte/zx279133
+          echo "=== $TARGET_DIR ==="
+          ls -lh "$TARGET_DIR" || true
+          INITRAMFS=$(find "$TARGET_DIR" -maxdepth 1 -type f -name '*skyworth_sk-d840n*initramfs.itb' 2>/dev/null | sort | head -1 || true)
+          SYSUP=$(find "$TARGET_DIR" -maxdepth 1 -type f -name '*skyworth_sk-d840n*sysupgrade.bin' 2>/dev/null | sort | head -1 || true)
+          if [ -z "$INITRAMFS" ] || [ ! -s "$INITRAMFS" ]; then
+            echo "::error::SK-D840N initramfs.itb was not produced in $TARGET_DIR"
+            exit 1
+          fi
+          if [ -z "$SYSUP" ] || [ ! -s "$SYSUP" ]; then
+            echo "::error::SK-D840N squashfs-sysupgrade.bin was not produced in $TARGET_DIR"
+            exit 1
+          fi
+          echo "initramfs: $INITRAMFS ($(stat -c%s "$INITRAMFS") bytes)"
+          echo "sysupgrade: $SYSUP ($(stat -c%s "$SYSUP") bytes)"
+          if [ -x staging_dir/host/bin/fwtool ]; then
+            if staging_dir/host/bin/fwtool -q -i /dev/null "$SYSUP" 2>/dev/null; then
+              echo "firmware metadata: OK"
+            else
+              echo "::warning::fwtool did not report firmware metadata in $SYSUP"
+            fi
+          fi
+
+      - name: Save built commit hash
+        if: steps.compile.outputs.status == 'success'
+        run: echo "${{ needs.check.outputs.commitHash }}" > .commitHash
+
+      - name: Save built commit hash cache
+        if: steps.compile.outputs.status == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: .commitHash
+          key: skd840n-built-${{ needs.check.outputs.commitHash }}
+
+      - name: Save feeds cache
+        if: always() && steps.feeds.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: feeds
+          key: skd840n-feeds-${{ env.CACHE_GEN }}-${{ hashFiles('feeds.conf.default') }}
+
+      - name: Save toolchain cache
+        if: always() && steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            dl
+            build_dir/toolchain-*
+            staging_dir/toolchain-*
+          key: skd840n-toolchain-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-${{ env.CACHE_GEN }}-${{ hashFiles('toolchain/**', 'include/kernel-*', 'include/kernel.mk', 'include/prereq-build.mk', 'config/Config*', 'rules.mk', 'feeds.conf.default', '.github/workflows/build-sk-d840n.yml') }}
+
+      - name: Save tools cache
+        if: always() && steps.tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            build_dir/host*
+            staging_dir/host*
+          key: skd840n-tools-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-${{ env.CACHE_GEN }}-${{ hashFiles('tools/**', 'include/host-build.mk', 'include/download.mk', 'include/unpack.mk', 'rules.mk', '.github/workflows/build-sk-d840n.yml') }}
+
+      - name: Save ccache
+        if: always() && steps.ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: skd840n-ccache-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-${{ env.CACHE_GEN }}-${{ hashFiles('.github/workflows/build-sk-d840n.yml') }}
+
+      - name: Save packages cache
+        if: always() && steps.packages.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            staging_dir/target-*
+            build_dir/target-*
+          key: skd840n-packages-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-${{ env.CACHE_GEN }}-${{ hashFiles('config/**', 'include/**', 'rules.mk', 'feeds.conf.default', '.github/workflows/build-sk-d840n.yml') }}
+
+      - name: Collect build evidence
+        if: always()
+        run: |
+          mkdir -p ./artifact/evidence
+          for f in /tmp/build-main.log /tmp/pkg-verbose.log /tmp/target-verbose.log /tmp/stage-verbose.log; do
+            [ -f "$f" ] && cp -f "$f" ./artifact/evidence/ 2>/dev/null
+          done
+          [ -d bin/.logs ] && cp -rf bin/.logs ./artifact/evidence/host-logs 2>/dev/null
+          [ -f .config ] && cp -f .config ./artifact/evidence/config.final 2>/dev/null
+          {
+            echo "=== compile step output status ==="
+            echo "status='${{ steps.compile.outputs.status }}'  (empty means the compile step did not report success)"
+            echo "device: ${{ env.DEVICE_PROFILE }}"
+            echo
+            echo "=== feeds revisions actually used ==="
+            for d in feeds/*; do
+              [ -d "$d/.git" ] && echo "$(basename "$d") $(git -C "$d" rev-parse --short HEAD) $(git -C "$d" log -1 --format=%cI)"
+            done
+            echo
+            echo "=== package selection counts ==="
+            echo "final .config  : $(grep -c '^CONFIG_PACKAGE_.*=y' .config 2>/dev/null || echo 0)"
+            echo "luci selected  : $(grep -c '^CONFIG_PACKAGE_luci.*=y' .config 2>/dev/null || echo 0)"
+            echo
+            echo "=== disk ==="
+            df -h
+            echo
+            echo "=== top-level tree sizes ==="
+            du -sh build_dir staging_dir .ccache bin dl 2>/dev/null || true
+            echo
+            echo "=== ccache stats ==="
+            (ccache -s 2>/dev/null || true) | head -25
+            echo
+            echo "=== tail of build-main.log ==="
+            tail -80 /tmp/build-main.log 2>/dev/null
+          } > ./artifact/evidence/state.txt 2>&1
+          ls -la ./artifact/evidence/
+          true
+
+      - name: Upload build evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SK-D840N_evidence_${{ env.BUILD_STAMP }}_run${{ github.run_number }}_${{ env.COMMIT_SHORT_HASH }}
+          path: ./artifact/evidence/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Prepare artifact
+        if: steps.compile.outputs.status == 'success'
+        run: |
+          set -e
+          mkdir -p ./artifact/package ./artifact/buildinfo
+          find ./bin/targets -type d -name packages -prune -exec rm -rf {} + 2>/dev/null || true
+          find ./bin/packages -type f \( -name '*.ipk' -o -name '*.apk' \) -exec cp -f {} ./artifact/package/ \; 2>/dev/null || true
+          find ./bin/targets -type f \( -name '*.buildinfo' -o -name '*.manifest' \) -exec cp -f {} ./artifact/buildinfo/ \; 2>/dev/null || true
+
+          FIRMWARE_PATH=./bin/targets/zte/zx279133
+          echo "FIRMWARE_PATH=$FIRMWARE_PATH" >> "$GITHUB_ENV"
+          echo "=== Stamping firmware filenames with ${IMAGE_VERSION} ==="
+          for f in "$FIRMWARE_PATH"/*; do
+            [ -f "$f" ] || continue
+            base=$(basename "$f")
+            case "$base" in
+              sha256sums|sha256sums.sig|profiles.json|*.manifest|*.buildinfo|config.seed) continue ;;
+              "${IMAGE_VERSION}_"*) continue ;;
+            esac
+            mv -f "$f" "$FIRMWARE_PATH/${IMAGE_VERSION}_${base}"
+            echo "  $base -> ${IMAGE_VERSION}_${base}"
+          done
+          if [ -f "$FIRMWARE_PATH/sha256sums" ]; then
+            (cd "$FIRMWARE_PATH" && rm -f sha256sums && find . -maxdepth 1 -type f ! -name sha256sums -printf '%P\n' | sort | xargs -r sha256sum > /tmp/skd840n-sha256sums && mv -f /tmp/skd840n-sha256sums sha256sums) || true
+            echo "=== sha256sums (regenerated) ==="
+            cat "$FIRMWARE_PATH/sha256sums" || true
+          fi
+
+          MANIFEST_FILE=$(find "$FIRMWARE_PATH" -maxdepth 1 -name '*.manifest' | head -1)
+          if [ -f "$MANIFEST_FILE" ]; then
+            FULL_KERNEL_VERSION=$(awk '/^kernel /{print $2; exit}' "$MANIFEST_FILE")
+            KERNEL_VERSION=$(printf '%s' "$FULL_KERNEL_VERSION" | sed 's/[~-].*//')
+            if [ -n "$KERNEL_VERSION" ]; then
+              echo "KERNEL_VERSION=$KERNEL_VERSION" >> "$GITHUB_ENV"
+            fi
+          fi
+          echo "=== Firmware files ==="
+          find "$FIRMWARE_PATH" -maxdepth 1 -type f | sort
+          echo "=== Package files count ==="
+          find ./artifact/package -type f | wc -l
+
+      - name: Upload buildinfo
+        if: steps.compile.outputs.status == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: SK-D840N_buildinfo_${{ env.BUILD_STAMP }}_run${{ github.run_number }}_${{ env.COMMIT_SHORT_HASH }}
+          path: ./artifact/buildinfo/
+          if-no-files-found: warn
+
+      - name: Upload package
+        if: steps.compile.outputs.status == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: SK-D840N_package_${{ env.BUILD_STAMP }}_run${{ github.run_number }}_${{ env.COMMIT_SHORT_HASH }}
+          path: ./artifact/package/
+          if-no-files-found: warn
+
+      - name: Upload firmware
+        if: steps.compile.outputs.status == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: SK-D840N_firmware_${{ env.BUILD_STAMP }}_run${{ github.run_number }}_${{ env.COMMIT_SHORT_HASH }}
+          path: ./bin/targets/zte/zx279133/
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        if: ${{ steps.compile.outputs.status == 'success' && (github.event_name != 'workflow_dispatch' || github.event.inputs.create_release == 'true') }}
+        uses: ncipollo/release-action@v1
+        with:
+          name: ${{ env.FIRMWARE_TAG }} ${{ env.BUILD_STAMP }} (${{ env.COMMIT_SHORT_HASH }})
+          allowUpdates: true
+          tag: ${{ env.FIRMWARE_TAG }}-${{ env.BUILD_STAMP }}-${{ env.COMMIT_SHORT_HASH }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          artifacts: ${{ env.FIRMWARE_PATH }}/*
+          body: |
+            ## OpenWrt Firmware for Skyworth SK-D840N
+
+            ### 固件信息
+            - 机型: Skyworth SK-D840N (ZTE ZX279133, 512M RAM / 256M SPI-NAND)
+            - Target: `${{ env.DEVICE_TARGET }}/${{ env.DEVICE_SUBTARGET }}`
+            - Profile: `${{ env.DEVICE_PROFILE }}`
+            - 固件版本: `${{ env.IMAGE_VERSION }}`
+            - 内核版本: `${{ env.KERNEL_VERSION }}`
+            - 默认地址: 192.168.1.1
+            - 构建时间: ${{ env.BUILD_DATE }}
+
+            ### 源码信息
+            - 源码仓库: ${{ env.SOURCE_REPO }}
+            - ${{ env.COMMIT_AUTHOR }}
+            - ${{ env.COMMIT_DATE }}
+            - ${{ env.COMMIT_MESSAGE }}
+            - `${{ env.COMMIT_HASH }}`
+
+            ### 固件文件
+            - `*initramfs.itb`: TTL + TFTP 内存引导包
+            - `*squashfs-sysupgrade.bin`: 正式持久化 sysupgrade 固件
+            - 刷机步骤见仓库 `docs/flashing/ttl-flash-sk-d840n.md`
+            - 校验文件见 Release 中的 `sha256sums`
+
+            ### 注意事项
+            - 首次刷机请先通过 initramfs.itb 引导，再执行 sysupgrade
+            - 刷机前请备份重要数据及设备只读分区
+            - 请勿跨版本保留配置刷机
+      - name: Prune superseded SK-D840N caches
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KEEP_GEN: "-${{ env.CACHE_GEN }}-"
+          KEEP_SHA_DISPATCH: ${{ github.sha }}
+          KEEP_SHA_CHECK: ${{ needs.check.outputs.commitHash }}
+        run: |
+          api="https://api.github.com/repos/${{ github.repository }}/actions/caches"
+          : > /tmp/caches.ndjson
+          page=1
+          while :; do
+            resp=$(curl -sf -H "Authorization: Bearer $GH_TOKEN" \
+                     -H "Accept: application/vnd.github+json" "$api?per_page=100&page=$page") \
+              || { echo "listing caches failed on page $page; skipping the prune"; exit 0; }
+            printf '%s' "$resp" | jq -c '.actions_caches[]' >> /tmp/caches.ndjson
+            [ "$(printf '%s' "$resp" | jq '.actions_caches | length')" -lt 100 ] && break
+            page=$((page + 1))
+          done
+          jq -r '[.id, (.size_in_bytes // 0), .key] | @tsv' /tmp/caches.ndjson > /tmp/caches.tsv
+          total=0; kept=0; pruned=0
+          while IFS=$'\t' read -r id size key; do
+            case "$key" in
+              skd840n-*) ;;
+              *) continue ;;
+            esac
+            total=$((total + size))
+            case "$key" in
+              *"$KEEP_GEN"*) kept=$((kept + size)) ;;
+              skd840n-built-"$KEEP_SHA_DISPATCH"|skd840n-built-"$KEEP_SHA_CHECK") kept=$((kept + size)) ;;
+              *)
+                code=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE \
+                  -H "Authorization: Bearer $GH_TOKEN" \
+                  -H "Accept: application/vnd.github+json" "$api/$id")
+                if [ "$code" = 204 ]; then
+                  pruned=$((pruned + 1))
+                  echo "  pruned $((size / 1048576)) MB  $key"
+                else
+                  echo "  prune failed (HTTP $code)  $key"
+                fi
+                ;;
+            esac
+          done < /tmp/caches.tsv
+          echo "skd840n cache: kept $((kept / 1048576)) MB, pruned $pruned entries, was $((total / 1048576)) MB"
