@@ -1,0 +1,15 @@
+diff --git a/target/linux/zte/image/boards/community/skyworth_sk-d840n.mk b/target/linux/zte/image/boards/community/skyworth_sk-d840n.mk
+index 600ab843a7..d6e114358f 100644
+--- a/target/linux/zte/image/boards/community/skyworth_sk-d840n.mk
++++ b/target/linux/zte/image/boards/community/skyworth_sk-d840n.mk
+@@ -17,6 +17,10 @@ define Device/skyworth_sk-d840n
+   DEVICE_MODEL := SK-D840N
+   DEVICE_DTS := zx279133-skyworth-sk-d840n
+   DEVICE_DTS_CONFIG := conf@133
++  DEVICE_PACKAGES += \
++	kmod-usb-net-rndis \
++	kmod-usb-net-cdc-ncm \
++	kmod-usb-net-cdc-ether
+   SUPPORTED_DEVICES := skyworth,sk-d840n
+ endef
+ TARGET_DEVICES += skyworth_sk-d840n

@@ -17,10 +17,6 @@ define Device/skyworth_sk-d840n
   DEVICE_MODEL := SK-D840N
   DEVICE_DTS := zx279133-skyworth-sk-d840n
   DEVICE_DTS_CONFIG := conf@133
-  DEVICE_PACKAGES += \
-	kmod-usb-net-rndis \
-	kmod-usb-net-cdc-ncm \
-	kmod-usb-net-cdc-ether
   SUPPORTED_DEVICES := skyworth,sk-d840n
 endef
 TARGET_DEVICES += skyworth_sk-d840n

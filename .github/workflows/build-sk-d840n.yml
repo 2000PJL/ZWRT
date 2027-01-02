@@ -92,6 +92,12 @@ jobs:
         with:
           fetch-depth: 1
 
+      - name: Apply SK-D840N build patch
+        run: |
+          git apply --check .github/patches/sk-d840n-usb-net.patch
+          git apply .github/patches/sk-d840n-usb-net.patch
+          echo "Applied USB CDC/RNDIS host packages patch"
+
       - name: Get Source Info
         run: |
           echo "SOURCE_REPO=${{ github.repository }}" >> "$GITHUB_ENV"
@@ -236,7 +242,10 @@ jobs:
             CONFIG_PACKAGE_luci \
             CONFIG_PACKAGE_luci-theme-design \
             CONFIG_PACKAGE_luci-app-zte-pon \
-            CONFIG_PACKAGE_dnsmasq-full; do
+            CONFIG_PACKAGE_dnsmasq-full \
+            CONFIG_PACKAGE_kmod-usb-net-rndis \
+            CONFIG_PACKAGE_kmod-usb-net-cdc-ncm \
+            CONFIG_PACKAGE_kmod-usb-net-cdc-ether; do
             if ! grep -qx "${sym}=y" .config; then
               echo "::error::${sym}=y is missing from .config after make defconfig"
               grep -E "^${sym}[= ]" .config || echo "  (absent from .config)"
