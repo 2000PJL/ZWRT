@@ -16,6 +16,8 @@
 #include <linux/random.h>
 
 #include "nnp_pon_hw.h"
+#include "nnp_kmod.h"
+#include "nnp_coord.h"
 
 static const char *nnp_pon_mode_name(u8 mode);
 
@@ -57,6 +59,8 @@ void nnp_pon_sync_carrier(struct nnp_pon_ctx *pon)
 		netif_carrier_off(pon->ndev);
 	nnp_zx279132_sync_xmac1_up_mux(
 		((struct nnp_netdev_priv *)netdev_priv(pon->ndev))->core);
+	if (pon->core)
+		nnp_coord_inval_pon_l2b_async(nnp_from_base(pon->core));
 }
 
 void nnp_pon_read_ugem_tx_cnt(struct nnp_pon_ctx *pon, u32 *out_pkts)
@@ -395,6 +399,8 @@ static void nnp_pon_clear_stale_data_hw_impl(struct nnp_pon_ctx *pon,
 	memset(pon->echo_ring, 0, sizeof(pon->echo_ring));
 	memset(pon->echo_repl, 0, sizeof(pon->echo_repl));
 	spin_unlock_bh(&pon->echo_lock);
+	if (pon->core)
+		nnp_coord_inval_pon_l2b_async(nnp_from_base(pon->core));
 }
 
 void nnp_pon_clear_stale_data_hw(struct nnp_pon_ctx *pon)
@@ -1973,7 +1979,7 @@ void nnp_pon_hw_apply_credentials(struct nnp_pon_ctx *pon)
 	if (!nnp_pon_mode_is_xgmac(pon->pon_mode))
 		return;
 
-	if (pon->ploam_fsm.onu_state > 1U) {
+	if (pon->ploam_fsm.onu_state > 1U || pon->onu_state > 1U) {
 		nnp_pon_clear_stale_data_hw(pon);
 		writel(0U, pon->pon_base + 0x59200U);
 		writel(0U, pon->pon_base + 0x59410U);
@@ -2008,13 +2014,13 @@ void nnp_pon_hw_apply_credentials(struct nnp_pon_ctx *pon)
 			nnp_pon_ploam_set_credentials(&pon->ploam_fsm,
 						      pon->sn8, pon->regid36,
 						      pon->pon_tag8);
-			nnp_pon_omci_sec_init(&pon->omci_sec, pon->pon_mode);
-			if (pon->pon_tag_valid)
-				(void)nnp_pon_omci_sec_install_ik(
-					&pon->omci_sec,
-					pon->ploam_fsm.pri_keys.omci_ik,
-					NNP_PON_IK_IMMEDIATE);
 		}
+		nnp_pon_omci_sec_init(&pon->omci_sec, pon->pon_mode);
+		if (pon->pon_tag_valid)
+			(void)nnp_pon_omci_sec_install_ik(
+				&pon->omci_sec,
+				pon->ploam_fsm.pri_keys.omci_ik,
+				NNP_PON_IK_IMMEDIATE);
 		spin_unlock_irqrestore(&pon->lock, flags);
 	}
 	nnp_pon_hw_update_sn_mic(pon);
@@ -2032,6 +2038,7 @@ void nnp_pon_stop_laser(struct nnp_pon_ctx *pon)
 		return;
 
 	pon->disabled = true;
+	pon->ranging_deadline = 0UL;
 	spin_lock_irqsave(&pon->lock, flags);
 	pon->data_tx_enabled = false;
 	pon->service_ready = false;
@@ -2067,6 +2074,9 @@ void nnp_pon_stop_laser(struct nnp_pon_ctx *pon)
 void nnp_pon_hw_finish_datapath(struct nnp_pon_ctx *pon, u16 primary_gem,
 				 bool have_primary)
 {
+	unsigned long flags;
+	unsigned int slot;
+
 	if (!pon || !pon->pon_base || !pon->mac_initialized)
 		return;
 	if (nnp_pon_mode_is_xgmac(pon->pon_mode)) {
@@ -2075,8 +2085,41 @@ void nnp_pon_hw_finish_datapath(struct nnp_pon_ctx *pon, u16 primary_gem,
 		nnp_pon_hw_write_dgem(pon, 0x3ffU, 1U);
 		nnp_pon_hw_write_dgem(pon, 0x3feU, 1U);
 	}
-	if (have_primary)
-		writel(primary_gem, pon->pon_base + 0x140004U);
+	if (!have_primary)
+		return;
+	writel(primary_gem, pon->pon_base + 0x140004U);
+	if (nnp_pon_mode_is_epon(pon->pon_mode))
+		return;
+	/*
+	 * nnp_pon_provision_gem() replaces the default TX GEM/QID on every
+	 * upstream GEM it installs, so the last provisioned VLAN GEM wins.
+	 * Untagged frames (e.g. PPPoE PADI) skip the VLAN flow lookup in
+	 * nnp_pon_select_tx_meta4() and use these defaults, sending untagged
+	 * traffic to the wrong GEM instead of the primary GEM. Restore the
+	 * defaults to the primary upstream data GEM after all flows are set.
+	 */
+	spin_lock_irqsave(&pon->lock, flags);
+	for (slot = 0U; slot < NNP_PON_MAX_GEMS; ++slot) {
+		const struct nnp_pon_gem_cfg *gm = &pon->gems[slot];
+		u32 meta4;
+
+		if (!gm->valid || !gm->upstream_en || gm->tcont_idx == 0U ||
+		    gm->gem_port_id == pon->omcc_gem_id ||
+		    gm->gem_port_id != primary_gem)
+			continue;
+		if (!nnp_pon_encode_itu_tx_meta4(gm->tcont_idx, gm->prio_qid,
+						 gm->gem_port_id, &meta4)) {
+			pon->default_tcont = gm->tcont_idx;
+			pon->default_qid = gm->prio_qid;
+			pon->default_data_gem = gm->gem_port_id;
+			pon->active_data_meta4 = meta4;
+			pon->data_tx_enabled = true;
+		}
+		break;
+	}
+	spin_unlock_irqrestore(&pon->lock, flags);
+	if (pon->core)
+		nnp_coord_inval_pon_l2b_async(nnp_from_base(pon->core));
 }
 
 int nnp_pon_hw_apply_mode(struct nnp_pon_ctx *pon, u8 mode, bool force)
@@ -2386,6 +2429,7 @@ int nnp_pon_hw_apply_mode(struct nnp_pon_ctx *pon, u8 mode, bool force)
 	pon->active_tx_path = 0U;
 	pon->o5_5949c_primed = false;
 	pon->o5_stall_consec = 0U;
+	pon->ranging_deadline = 0UL;
 	if (prev_mode != mode) {
 		pon->o5_reinit_backoff_stage = 0U;
 		pon->o5_reinit_not_before = 0UL;
@@ -2539,49 +2583,6 @@ static void nnp_pon_poll_xgmac_locked(struct nnp_pon_ctx *pon)
 		pon->o5_5949c_primed = true;
 	}
 
-	/* 10s O4 ranging timeout recovery */
-	if (pon->ploam_fsm.onu_state == 4U && pon->ranging_deadline &&
-	    time_after_eq(jiffies, pon->ranging_deadline)) {
-		pon->ranging_timeouts++;
-		pon->ranging_deadline = 0UL;
-		dev_warn(pon->dev,
-			 "pon: O4 ranging timeout (onu_id=%u cnt=%u), resetting to O1\n",
-			 pon->onu_id, pon->ranging_timeouts);
-		nnp_pon_clear_stale_data_hw(pon);
-		writel(0U, pon->pon_base + 0x59200U);
-		writel(0U, pon->pon_base + 0x59410U);
-		pon->hw_eqd = 0U;
-		nnp_pon_hw_set_upstream(pon, false);
-		nnp_pon_hw_set_state(pon, pon->emergency_stop ? 7U : 1U, 0x3ffU);
-		nnp_pon_hw_set_sn_alloc_en(pon, !pon->disabled &&
-						!pon->emergency_stop);
-		spin_lock_irqsave(&pon->lock, flags);
-		nnp_pon_ploam_reset_activation(&pon->ploam_fsm);
-		pon->onu_state = pon->ploam_fsm.onu_state;
-		pon->onu_id = pon->ploam_fsm.onu_id;
-		pon->omcc_gem_id = NNP_PON_OMCC_DEFAULT_GEM;
-		pon->data_tx_enabled = false;
-		pon->service_ready = false;
-		pon->active_data_meta4 = NNP_PON_TX_IDLE_META4;
-		if (pon->custom_msk_active) {
-			pon->custom_msk_active = false;
-			memzero_explicit(pon->custom_msk,
-					 sizeof(pon->custom_msk));
-			nnp_pon_ploam_set_credentials(&pon->ploam_fsm,
-						      pon->sn8, pon->regid36,
-						      pon->pon_tag8);
-			nnp_pon_omci_sec_init(&pon->omci_sec, pon->pon_mode);
-			if (pon->pon_tag_valid)
-				(void)nnp_pon_omci_sec_install_ik(
-					&pon->omci_sec,
-					pon->ploam_fsm.pri_keys.omci_ik,
-					NNP_PON_IK_IMMEDIATE);
-		}
-		spin_unlock_irqrestore(&pon->lock, flags);
-		nnp_pon_sync_carrier(pon);
-		nnp_pon_uapi_notify_state(pon);
-	}
-
 	if (pon->ploam_fsm.onu_state == 1U && !pon->disabled &&
 	    !pon->emergency_stop) {
 		writel(readl(pon->pon_base + 0x58400U) | BIT(0),
@@ -2614,6 +2615,7 @@ static void nnp_pon_poll_xgmac_locked(struct nnp_pon_ctx *pon)
 		unsigned int i;
 		u32 act;
 		u8 prev_st;
+		bool tcont_changed = false;
 
 		if (!(readl(pon->pon_base + 0x5851cU) & BIT(0)))
 			break;
@@ -2690,10 +2692,30 @@ static void nnp_pon_poll_xgmac_locked(struct nnp_pon_ctx *pon)
 				 pon->ploam_fsm.onu_state, nid);
 		}
 		if (act & NNP_PON_ACT_PROG_TCONT) {
-			(void)nnp_pon_provision_tcont(
-				pon, pon->ploam_out.tcont_slot,
-				pon->ploam_out.tcont_alloc_id,
-				pon->ploam_out.tcont_enable != 0U);
+			u8 tc_slot = pon->ploam_out.tcont_slot;
+			bool tc_en = pon->ploam_out.tcont_enable != 0U;
+			bool prev_valid = false;
+			u16 prev_aid = 0U;
+			u8 prev_def = 0U;
+
+			if (tc_slot <= NNP_PON_MAX_UOPC_DATA_TCONTS) {
+				spin_lock_irqsave(&pon->lock, flags);
+				prev_valid = pon->tconts[tc_slot].valid;
+				prev_aid = pon->tconts[tc_slot].alloc_id;
+				prev_def = pon->default_tcont;
+				spin_unlock_irqrestore(&pon->lock, flags);
+			}
+			if (!nnp_pon_provision_tcont(
+				    pon, tc_slot, pon->ploam_out.tcont_alloc_id,
+				    tc_en) &&
+			    tc_slot <= NNP_PON_MAX_UOPC_DATA_TCONTS) {
+				spin_lock_irqsave(&pon->lock, flags);
+				if (pon->tconts[tc_slot].valid != prev_valid ||
+				    pon->tconts[tc_slot].alloc_id != prev_aid ||
+				    pon->default_tcont != prev_def)
+					tcont_changed = true;
+				spin_unlock_irqrestore(&pon->lock, flags);
+			}
 		}
 		if (act & NNP_PON_ACT_PROG_EQD) {
 			u32 raw_eqd = get_unaligned_be32(&ds48[5]);
@@ -2773,10 +2795,60 @@ static void nnp_pon_poll_xgmac_locked(struct nnp_pon_ctx *pon)
 				state_changed = true;
 			}
 			spin_unlock_irqrestore(&pon->lock, flags);
-			nnp_pon_sync_carrier(pon);
+			if (state_changed || tcont_changed ||
+			    (act & (NNP_PON_ACT_PROG_ONUID_OMCC |
+				    NNP_PON_ACT_EMERGENCY_STOP)))
+				nnp_pon_sync_carrier(pon);
 			if (state_changed)
 				nnp_pon_uapi_notify_state(pon);
 		}
+	}
+
+	/*
+	 * Check 10s O4 ranging timeout AFTER draining the downstream PLOAM
+	 * FIFO so an already-queued Ranging_Time is never discarded if this
+	 * poll woke up at or past the deadline.
+	 */
+	if (pon->ploam_fsm.onu_state == 4U && pon->ranging_deadline &&
+	    time_after_eq(jiffies, pon->ranging_deadline)) {
+		pon->ranging_timeouts++;
+		pon->ranging_deadline = 0UL;
+		dev_warn(pon->dev,
+			 "pon: O4 ranging timeout (onu_id=%u cnt=%u), resetting to O1\n",
+			 pon->onu_id, pon->ranging_timeouts);
+		nnp_pon_clear_stale_data_hw(pon);
+		writel(0U, pon->pon_base + 0x59200U);
+		writel(0U, pon->pon_base + 0x59410U);
+		pon->hw_eqd = 0U;
+		nnp_pon_hw_set_upstream(pon, false);
+		nnp_pon_hw_set_state(pon, pon->emergency_stop ? 7U : 1U, 0x3ffU);
+		nnp_pon_hw_set_sn_alloc_en(pon, !pon->disabled &&
+						!pon->emergency_stop);
+		spin_lock_irqsave(&pon->lock, flags);
+		nnp_pon_ploam_reset_activation(&pon->ploam_fsm);
+		pon->onu_state = pon->ploam_fsm.onu_state;
+		pon->onu_id = pon->ploam_fsm.onu_id;
+		pon->omcc_gem_id = NNP_PON_OMCC_DEFAULT_GEM;
+		pon->data_tx_enabled = false;
+		pon->service_ready = false;
+		pon->active_data_meta4 = NNP_PON_TX_IDLE_META4;
+		if (pon->custom_msk_active) {
+			pon->custom_msk_active = false;
+			memzero_explicit(pon->custom_msk,
+					 sizeof(pon->custom_msk));
+			nnp_pon_ploam_set_credentials(&pon->ploam_fsm,
+						      pon->sn8, pon->regid36,
+						      pon->pon_tag8);
+		}
+		nnp_pon_omci_sec_init(&pon->omci_sec, pon->pon_mode);
+		if (pon->pon_tag_valid)
+			(void)nnp_pon_omci_sec_install_ik(
+				&pon->omci_sec,
+				pon->ploam_fsm.pri_keys.omci_ik,
+				NNP_PON_IK_IMMEDIATE);
+		spin_unlock_irqrestore(&pon->lock, flags);
+		nnp_pon_sync_carrier(pon);
+		nnp_pon_uapi_notify_state(pon);
 	}
 }
 
@@ -3853,18 +3925,20 @@ void nnp_pon_quiesce(struct nnp_pon_ctx *pon)
 }
 
 void nnp_pon_rx_ctrl_ingest(struct nnp_priv *priv,
+			     struct napi_struct *napi,
 			     const struct nnp_pon_rx_ctrl_info *info,
 			     const u8 *payload, u32 raw_w1)
 {
 	struct nnp_pon_ctx *pon;
 	const u8 *ring_src = payload;
-	size_t ring_len = info->wire_len;
+	size_t ring_len;
 	bool mic_ok = true;
 	unsigned long flags;
 
 	if (!priv || !info || !payload || info->wire_len == 0U ||
 	    info->wire_len > NNP_PON_OMCI_BUF_CAP)
 		return;
+	ring_len = info->wire_len;
 
 	if (info->kind == NNP_PON_RX_CTRL_ITU_OMCI)
 		priv->rx_omci_frames++;
@@ -3921,8 +3995,10 @@ void nnp_pon_rx_ctrl_ingest(struct nnp_priv *priv,
 
 	if (info->kind == NNP_PON_RX_CTRL_EPON_OAM && pon->ndev &&
 	    netif_running(pon->ndev)) {
-		struct sk_buff *skb =
-			napi_alloc_skb(&priv->napi, info->wire_len + NET_IP_ALIGN);
+		struct sk_buff *skb = napi ?
+			napi_alloc_skb(napi, info->wire_len + NET_IP_ALIGN) :
+			netdev_alloc_skb(pon->ndev,
+					 info->wire_len + NET_IP_ALIGN);
 
 		if (skb) {
 			skb_reserve(skb, NET_IP_ALIGN);
@@ -3930,7 +4006,12 @@ void nnp_pon_rx_ctrl_ingest(struct nnp_priv *priv,
 			skb->protocol = eth_type_trans(skb, pon->ndev);
 			if (pon->ndev->tstats)
 				dev_sw_netstats_rx_add(pon->ndev, info->wire_len);
-			napi_gro_receive(&priv->napi, skb);
+			/*
+			 * Deliver IEEE 802.3ah OAM control frames directly
+			 * using the active polling context instead of group 0's
+			 * lockless GRO/rx_list.
+			 */
+			netif_receive_skb(skb);
 		}
 	}
 }
@@ -4847,5 +4928,128 @@ int nnp_pon_resolve_offload_uplink(struct nnp_priv *priv, u16 outer_tci,
 
 	*out_qid9 = qid9;
 	*out_gem_id = gem_id;
+	return 0;
+}
+
+int nnp_pon_resolve_l2b_uplink(struct nnp_priv *priv, u16 pon_vid,
+			       u16 *out_qid9, u16 *out_gem_id,
+			       u8 *out_pcp, bool *out_rx_only)
+{
+	struct nnp_pon_ctx *pon;
+	u16 gem_id, tcont, qid, qid9, nflows, i, g;
+	u8 pbit_mask = 0U;
+	bool is_epon, matched_uc = false, matched_mc = false, has_rewrite = false;
+	bool service_ready, vlan_pass;
+	u8 onu_state;
+	unsigned long flags;
+
+	if (!priv || !out_qid9 || !out_gem_id || !out_pcp || !out_rx_only ||
+	    !priv->has_pon_port || pon_vid == 0U || pon_vid >= 4095U)
+		return -EINVAL;
+	pon = READ_ONCE(priv->pon);
+	if (!pon)
+		return -ENODEV;
+
+	*out_qid9 = 0U;
+	*out_gem_id = 0U;
+	*out_pcp = 0U;
+	*out_rx_only = false;
+
+	spin_lock_irqsave(&pon->lock, flags);
+	is_epon = nnp_pon_mode_is_epon(pon->pon_mode);
+	onu_state = pon->onu_state;
+	service_ready = pon->service_ready;
+	vlan_pass = (pon->vlan_cfg.mode == NNP_PON_VLAN_MODE_PASS);
+	if (!pon->data_tx_enabled || onu_state != 5U ||
+	    (is_epon && !service_ready)) {
+		spin_unlock_irqrestore(&pon->lock, flags);
+		return -EAGAIN;
+	}
+	if (!vlan_pass) {
+		spin_unlock_irqrestore(&pon->lock, flags);
+		return -EOPNOTSUPP;
+	}
+
+	gem_id = pon->default_data_gem;
+	tcont = pon->default_tcont;
+	qid = pon->default_qid;
+	nflows = pon->flow_count;
+	if (nflows > ZTE_PON_MAX_FLOWS)
+		nflows = ZTE_PON_MAX_FLOWS;
+
+	if (is_epon) {
+		/*
+		 * EPON hardware TX uses `epon_llid_idx` (`pon->default_data_gem`).
+		 * When `llid == 0`, Stage-5 `s5_pon_tx` treats `r25 == 0` as the
+		 * GPON default GEM sentinel (`0x0401`); gracefully fall back to the
+		 * CPU software bridge without touching Stage-5 microcode WCET.
+		 */
+		spin_unlock_irqrestore(&pon->lock, flags);
+		if (gem_id == 0U || gem_id == 0xffffU)
+			return -EOPNOTSUPP;
+		*out_gem_id = gem_id;
+		*out_qid9 = (u16)(((((u16)(tcont & 0x1fU)) << 4) |
+				   (qid & 0x0fU)) & 0x1ffU);
+		*out_pcp = 0U;
+		*out_rx_only = false;
+		return 0;
+	}
+
+	for (i = 0U; i < nflows; ++i) {
+		const struct zte_pon_flow *fl = &pon->uapi_flows[i];
+		u16 f_avid = fl->ani_vid & 0x0fffU;
+		u16 f_uvid = fl->uni_vid & 0x0fffU;
+		bool vid_match;
+
+		if (f_avid == 0U && f_uvid == 0U)
+			continue;
+		vid_match = (f_avid == pon_vid || f_uvid == pon_vid);
+		if (!vid_match)
+			continue;
+		if (fl->multicast) {
+			matched_mc = true;
+			continue;
+		}
+		if (fl->vlan_act != 0U ||
+		    (f_avid != 0U && f_uvid != 0U && f_avid != f_uvid)) {
+			has_rewrite = true;
+			break;
+		}
+		if (fl->gem_id != 0U) {
+			gem_id = fl->gem_id;
+			pbit_mask = fl->pbit_mask;
+			matched_uc = true;
+			break;
+		}
+	}
+
+	if (!has_rewrite && (matched_uc || !matched_mc)) {
+		for (g = 0U; g < NNP_PON_MAX_GEMS; ++g) {
+			const struct nnp_pon_gem_cfg *gm = &pon->gems[g];
+
+			if (gm->valid && gm->upstream_en &&
+			    gm->gem_port_id == gem_id) {
+				tcont = gm->tcont_idx;
+				qid = gm->prio_qid;
+				break;
+			}
+		}
+	}
+	spin_unlock_irqrestore(&pon->lock, flags);
+
+	if (has_rewrite)
+		return -EOPNOTSUPP;
+	if (!matched_uc && matched_mc) {
+		*out_rx_only = true;
+		return 0;
+	}
+	if (gem_id == 0U || gem_id == 0xffffU)
+		return -EAGAIN;
+
+	qid9 = (u16)(((((u16)(tcont & 0x3fU)) << 3) | (qid & 0x07U)) & 0x1ffU);
+	*out_gem_id = gem_id;
+	*out_qid9 = qid9;
+	*out_pcp = pbit_mask ? (u8)min_t(unsigned int, __ffs(pbit_mask), 7U) : 0U;
+	*out_rx_only = false;
 	return 0;
 }
