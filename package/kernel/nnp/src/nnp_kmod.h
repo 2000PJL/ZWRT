@@ -654,6 +654,7 @@ struct nnp_kmod_priv {
 		u16  pon_uc_vid;
 		u16  pon_mc_vid;
 		bool mixed_subif_vid;
+		bool vlan_filtering;
 		u64  direct_hp_mask;
 		u64  subif_hp_mask;
 	} l2_sync_cands[NNP_MAX_L2_BRIDGES * 2U];
@@ -699,6 +700,7 @@ struct nnp_kmod_priv {
 		bool has_stat;
 		bool ext_learned;
 		bool pon_uplink;
+		bool pon_llid0;
 		u8   flush_failures;
 		u8   vlan_op;
 		u8   dmac[6];
