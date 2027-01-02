@@ -320,23 +320,17 @@ jobs:
           restore-keys: |
             skd840n-packages-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-${{ env.CACHE_GEN }}-
 
-      # Re-date every restored build tree to "now": without it, every restored stamp is
-      # older than the fresh checkout and make rebuilds the world even on a cache hit.
-      # Subtree gates are excluded so changed inputs still trigger a rebuild.
-      - name: Repair timestamps of restored build trees
+      # Keep cached build artifacts at their original mtimes: their relative order
+      # (prepared < configured < built < installed, and dependency package stamps)
+      # is what makes incremental builds work. Only age the freshly checked-out
+      # sources so they are older than every restored cache entry.
+      - name: Normalize source timestamps for restored build caches
         run: |
-          echo "Re-dating restored build trees..."
-          for d in dl build_dir/toolchain-* staging_dir/toolchain-* \
-                   build_dir/host* staging_dir/host* \
-                   staging_dir/target-* build_dir/target-*; do
-            find "$d" -type f \
-              -not -name '.tools_*' -not -name '.toolchain_*' \
-              -not -name '.package_*' -not -name '.target_*' \
-              -exec touch {} + 2>/dev/null || true
-          done
-          echo "=== restored tree sizes after re-dating ==="
+          echo "Aging checked-out source files..."
+          git ls-files -z | xargs -0 touch -h -d '1980-01-01 00:00:00 UTC'
+          echo "=== restored tree sizes ==="
           du -sh build_dir staging_dir dl 2>/dev/null || true
-          date '+re-dated at %H:%M:%S'
+          date '+source timestamps normalized at %H:%M:%S'
 
       - name: Download packages
         run: make download -j16
@@ -366,11 +360,18 @@ jobs:
 
           echo "Build failed!"
           set +e
-          pkg=$(grep -o 'ERROR: package/[^ ]* failed to build' /tmp/build-main.log | head -1 | sed 's|ERROR: package/||; s| failed to build||')
-          echo "Failing package: ${pkg:-unknown}"
+          pkg_line=$(grep -oE 'ERROR: package/[^ ]+( \[[^]]+\])? failed to build' /tmp/build-main.log | head -1 || true)
+          pkg=$(printf '%s\n' "$pkg_line" | sed -E 's|^ERROR: package/([^ ]+).*|\1|')
+          build_type=$(printf '%s\n' "$pkg_line" | sed -nE 's|.*\[([^]]+)\].*|\1|p')
+          echo "Failing package: ${pkg:-unknown}${build_type:+ [${build_type}]}"
           if [ -n "$pkg" ]; then
-            echo "=== Verbose re-run: package/${pkg} ==="
-            make "package/${pkg}/compile" V=s 2>&1 | tee /tmp/pkg-verbose.log | tail -150
+            if [ "$build_type" = "host" ]; then
+              rerun_target="package/${pkg}/host/compile"
+            else
+              rerun_target="package/${pkg}/compile"
+            fi
+            echo "=== Verbose re-run: ${rerun_target} ==="
+            make "${rerun_target}" V=s 2>&1 | tee /tmp/pkg-verbose.log | tail -200
           fi
 
           stage=$(grep -o 'ERROR: [^ ]* failed to build' /tmp/build-main.log | head -1 | sed 's|ERROR: ||; s| failed to build||')
@@ -440,7 +441,7 @@ jobs:
           key: skd840n-feeds-${{ env.CACHE_GEN }}-${{ hashFiles('feeds.conf.default') }}
 
       - name: Save toolchain cache
-        if: always() && steps.toolchain.outputs.cache-hit != 'true'
+        if: steps.compile.outputs.status == 'success' && steps.toolchain.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -450,7 +451,7 @@ jobs:
           key: skd840n-toolchain-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-${{ env.CACHE_GEN }}-${{ hashFiles('toolchain/**', 'include/kernel-*', 'include/kernel.mk', 'include/prereq-build.mk', 'config/Config*', 'rules.mk', 'feeds.conf.default', '.github/workflows/build-sk-d840n.yml') }}
 
       - name: Save tools cache
-        if: always() && steps.tools.outputs.cache-hit != 'true'
+        if: steps.compile.outputs.status == 'success' && steps.tools.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -466,7 +467,7 @@ jobs:
           key: skd840n-ccache-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-${{ env.CACHE_GEN }}-${{ hashFiles('.github/workflows/build-sk-d840n.yml') }}
 
       - name: Save packages cache
-        if: always() && steps.packages.outputs.cache-hit != 'true'
+        if: steps.compile.outputs.status == 'success' && steps.packages.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -481,7 +482,8 @@ jobs:
           for f in /tmp/build-main.log /tmp/pkg-verbose.log /tmp/target-verbose.log /tmp/stage-verbose.log; do
             [ -f "$f" ] && cp -f "$f" ./artifact/evidence/ 2>/dev/null
           done
-          [ -d bin/.logs ] && cp -rf bin/.logs ./artifact/evidence/host-logs 2>/dev/null
+          if [ -d logs ]; then cp -rf logs ./artifact/evidence/build-logs 2>/dev/null || true; fi
+          if [ -d bin/.logs ]; then cp -rf bin/.logs ./artifact/evidence/host-logs 2>/dev/null || true; fi
           [ -f .config ] && cp -f .config ./artifact/evidence/config.final 2>/dev/null
           {
             echo "=== compile step output status ==="
